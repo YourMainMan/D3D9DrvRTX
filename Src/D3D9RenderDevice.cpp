@@ -3618,7 +3618,7 @@ namespace LightTuner {
 	static float gFogVolScale = 50.0f;               // how much more it lights fog than surfaces
 	static float gFogRadius = 8.0f;                  // sphere radius in Unreal units
 	static bool gApiLights = false;
-	static float gApiScale = 20.0f;     // brightness calibration for lights.api=1
+	static float gApiScale = 2000.0f;   // brightness calibration for lights.api=1
 	static float gApiExponent = 2.0f;   // radiance grows with (range/1000)^exponent, like Remix's own conversion
 	static float gApiRadius = 8.0f;     // sphere radius, matches rtx.lightConversionSphereLightFixedRadius
 	static ULONGLONG gLastStamp = 0;
@@ -3637,7 +3637,7 @@ namespace LightTuner {
 		gMult.clear();
 		gFog.clear();
 		gFogBase = 2.0f; gFogVolScale = 50.0f; gFogRadius = 8.0f;
-		gApiLights = false; gApiScale = 20.0f; gApiExponent = 2.0f; gApiRadius = 8.0f;
+		gApiLights = false; gApiScale = 2000.0f; gApiExponent = 2.0f; gApiRadius = 8.0f;
 		FILE* f = _wfopen(L"LightTuner.txt", L"r, ccs=UTF-8");
 		if (!f) return;
 		wchar_t line[512];
@@ -3710,10 +3710,20 @@ namespace LightTuner {
 			remixapi_LightInfo info{};
 			info.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
 			info.pNext = &sphere;
-			info.hash = hash;
+			// New hash every time the light is rebuilt: Remix destroys lights at the end of the frame,
+			// so re-using the old hash straight away can leave the old light in place.
+			static uint64_t rebuild = 0;
+			info.hash = hash ^ ((++rebuild) * 0x9E3779B97F4A7C15ull);
 			info.radiance = remixapi_Float3D{ r, g, b };
 			ApiLight l{ nullptr, r, g, b, radius, vol, a->Location, true };
-			if (api.CreateLight(&info, &l.handle) != REMIXAPI_ERROR_CODE_SUCCESS) l.handle = nullptr;
+			const remixapi_ErrorCode err = api.CreateLight(&info, &l.handle);
+			if (err != REMIXAPI_ERROR_CODE_SUCCESS) l.handle = nullptr;
+			static int logged = 0;
+			if (logged < 10 || err != REMIXAPI_ERROR_CODE_SUCCESS && logged < 30) {
+				logged++;
+				debugf(NAME_D3D9DrvRTX, TEXT("LightTuner: CreateLight %s err=%d pos=(%.0f,%.0f,%.0f) radius=%.1f radiance=(%.2f,%.2f,%.2f) fog=%.2f"),
+					a->GetName(), (int)err, a->Location.X, a->Location.Y, a->Location.Z, radius, r, g, b, vol);
+			}
 			m[a] = l;
 			it = m.find(a);
 		}
