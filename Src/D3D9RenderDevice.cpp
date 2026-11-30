@@ -907,16 +907,17 @@ UBOOL UD3D9RenderDevice::SetRes(INT NewX, INT NewY, INT NewColorBytes, UBOOL Ful
 			// Register the game's D3D9 device with the Remix API. Without this, API calls that add
 			// things to the scene (CreateLight etc., used by Light Tuner) fail with error 7.
 			if (remixInterface.dxvk_RegisterD3D9Device) {
-				// IID_IDirect3DDevice9Ex, defined here so no extra GUID library is needed
+				// Remix's register function only checks that the object really is Remix's own device
+				// (dynamic_cast to its D3D9DeviceEx class) and fails safely if not. The game creates a
+				// plain D3D9 device, which won't hand out the 9Ex interface through QueryInterface, but
+				// it's the same object, so pass it over directly.
 				static const GUID kIIDDevice9Ex = { 0xb18b10ce, 0x2649, 0x405a, { 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a } };
 				IDirect3DDevice9Ex* deviceEx = nullptr;
-				if (SUCCEEDED(m_d3dDevice->QueryInterface(kIIDDevice9Ex, (void**)&deviceEx)) && deviceEx) {
-					remixapi_ErrorCode regErr = remixInterface.dxvk_RegisterD3D9Device(deviceEx);
-					debugf(NAME_D3D9DrvRTX, TEXT("RTX Remix API device registration: %d (0 = ok)"), (int)regErr);
-					deviceEx->Release();
-				} else {
-					debugf(NAME_D3D9DrvRTX, TEXT("RTX Remix API device registration: device has no IDirect3DDevice9Ex"));
-				}
+				bool queried = SUCCEEDED(m_d3dDevice->QueryInterface(kIIDDevice9Ex, (void**)&deviceEx)) && deviceEx;
+				if (!queried) deviceEx = reinterpret_cast<IDirect3DDevice9Ex*>(m_d3dDevice);
+				remixapi_ErrorCode regErr = remixInterface.dxvk_RegisterD3D9Device(deviceEx);
+				debugf(NAME_D3D9DrvRTX, TEXT("RTX Remix API device registration: %d (0 = ok, via %s)"), (int)regErr, queried ? TEXT("QueryInterface") : TEXT("direct"));
+				if (queried) deviceEx->Release();
 			}
 		} else {
 			debugf(NAME_D3D9DrvRTX, TEXT("Failed to initialize RTX Remix API! Error: %d"), remixErr);
