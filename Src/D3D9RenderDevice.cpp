@@ -3598,6 +3598,178 @@ std::unordered_set<int> UD3D9RenderDevice::LightSlots::updateActors(const std::v
 	return unsetSlots;
 }
 
+/*-----------------------------------------------------------------------------
+	Light tuner (for the LightTuner overlay app).
+	Every few frames the renderer writes the 5 lights nearest the camera to
+	LightTuner_near.txt, and reads per-light strength multipliers from
+	LightTuner.txt (lines "Map.LightName=0.75"). Changes apply live.
+	Both files live next to the game (System64).
+-----------------------------------------------------------------------------*/
+#include <map>
+#include <string>
+#include <cstdio>
+#include <algorithm>
+#include <cwctype>
+#include <functional>
+namespace LightTuner {
+	static std::map<std::wstring, float> gMult;
+	static std::map<std::wstring, float> gFog;      // per-light fog glow (key without ".fog")
+	static float gFogBase = 2.0f;                    // radiance of a fog light at fog strength 1
+	static float gFogVolScale = 50.0f;               // how much more it lights fog than surfaces
+	static float gFogRadius = 8.0f;                  // sphere radius in Unreal units
+	static bool gApiLights = false;
+	static float gApiScale = 20.0f;     // brightness calibration for lights.api=1
+	static float gApiExponent = 2.0f;   // radiance grows with (range/1000)^exponent, like Remix's own conversion
+	static float gApiRadius = 8.0f;     // sphere radius, matches rtx.lightConversionSphereLightFixedRadius
+	static ULONGLONG gLastStamp = 0;
+	static int gFrame = 0;
+	static std::wstring gMap;
+
+	static ULONGLONG fileStamp(const wchar_t* path) {
+		WIN32_FILE_ATTRIBUTE_DATA d;
+		if (!GetFileAttributesExW(path, GetFileExInfoStandard, &d)) return 0;
+		return (((ULONGLONG)d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
+	}
+	static void reload() {
+		ULONGLONG st = fileStamp(L"LightTuner.txt");
+		if (st == gLastStamp) return;
+		gLastStamp = st;
+		gMult.clear();
+		gFog.clear();
+		gFogBase = 2.0f; gFogVolScale = 50.0f; gFogRadius = 8.0f;
+		gApiLights = false; gApiScale = 20.0f; gApiExponent = 2.0f; gApiRadius = 8.0f;
+		FILE* f = _wfopen(L"LightTuner.txt", L"r, ccs=UTF-8");
+		if (!f) return;
+		wchar_t line[512];
+		while (fgetws(line, 512, f)) {
+			std::wstring l(line);
+			size_t eq = l.find(L'=');
+			if (eq == std::wstring::npos || l[0] == L';' || l[0] == L'#') continue;
+			std::wstring k = l.substr(0, eq);
+			float v = (float)_wtof(l.substr(eq + 1).c_str());
+			std::transform(k.begin(), k.end(), k.begin(), ::towlower);
+			while (!k.empty() && iswspace(k.back())) k.pop_back();
+			if (k == L"fog.base") gFogBase = v;
+			else if (k == L"fog.volumescale") gFogVolScale = v;
+			else if (k == L"fog.radius") gFogRadius = v;
+			else if (k == L"lights.api") gApiLights = v > 0.5f;
+			else if (k == L"api.scale") gApiScale = v;
+			else if (k == L"api.exponent") gApiExponent = v;
+			else if (k == L"api.radius") gApiRadius = v;
+			else if (k.size() > 4 && k.compare(k.size() - 4, 4, L".fog") == 0) gFog[k.substr(0, k.size() - 4)] = v;
+			else gMult[k] = v;
+		}
+		fclose(f);
+	}
+	static std::wstring key(FSceneNode* frame, AActor* a) {
+		std::wstring m(appToUnicode(frame->Level->GetOuter()->GetName()));
+		std::wstring n(appToUnicode(a->GetName()));
+		std::wstring k = m + L"." + n;
+		std::transform(k.begin(), k.end(), k.begin(), ::towlower);
+		return k;
+	}
+	static float mult(FSceneNode* frame, AActor* a) {
+		if (gMult.empty()) return 1.0f;
+		auto it = gMult.find(key(frame, a));
+		return it == gMult.end() ? 1.0f : it->second;
+	}
+	static float fog(FSceneNode* frame, AActor* a) {
+		if (gFog.empty()) return 0.0f;
+		auto it = gFog.find(key(frame, a));
+		return it == gFog.end() ? 0.0f : it->second;
+	}
+
+	// Remix API sphere lights. Used two ways:
+	//  - lights.api=0 (default, old behaviour): the game's lights go through D3D9 as before, and any
+	//    Fog-ticked light gets an extra "fog light" here that lights the Remix fog strongly but barely
+	//    touches surfaces (ordinary lights still light the fog a little).
+	//  - lights.api=1: every Unreal light is created here instead of through D3D9, so each one can have
+	//    its own fog glow (volumetricRadianceScale): 0 unless Fog-ticked. Overall brightness = api.scale.
+
+	struct ApiLight { remixapi_LightHandle handle; float r, g, b, radius, vol; FVector loc; bool used; };
+	static std::map<AActor*, ApiLight> gFogLights, gApiLightMap;
+
+	static void beginFrame() {
+		for (auto& p : gFogLights) p.second.used = false;
+		for (auto& p : gApiLightMap) p.second.used = false;
+	}
+
+	static void drawSphere(remixapi_Interface& api, std::map<AActor*, ApiLight>& m, AActor* a, uint64_t hash,
+	                       float r, float g, float b, float radius, float vol) {
+		auto it = m.find(a);
+		bool changed = it == m.end() || it->second.r != r || it->second.g != g || it->second.b != b ||
+			it->second.radius != radius || it->second.vol != vol || it->second.loc != a->Location;
+		if (changed) {
+			if (it != m.end() && it->second.handle) api.DestroyLight(it->second.handle);
+			remixapi_LightInfoSphereEXT sphere{};
+			sphere.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
+			sphere.position = remixapi_Float3D{ a->Location.X, a->Location.Y, a->Location.Z };
+			sphere.radius = radius;
+			sphere.shaping_hasvalue = false;
+			sphere.volumetricRadianceScale = vol;
+			remixapi_LightInfo info{};
+			info.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+			info.pNext = &sphere;
+			info.hash = hash;
+			info.radiance = remixapi_Float3D{ r, g, b };
+			ApiLight l{ nullptr, r, g, b, radius, vol, a->Location, true };
+			if (api.CreateLight(&info, &l.handle) != REMIXAPI_ERROR_CODE_SUCCESS) l.handle = nullptr;
+			m[a] = l;
+			it = m.find(a);
+		}
+		it->second.used = true;
+		if (it->second.handle) api.DrawLightInstance(it->second.handle);
+	}
+
+	static void endMap(remixapi_Interface& api, std::map<AActor*, ApiLight>& m) {
+		for (auto it = m.begin(); it != m.end(); ) {
+			if (!it->second.used) {
+				if (it->second.handle) api.DestroyLight(it->second.handle);
+				it = m.erase(it);
+			} else ++it;
+		}
+	}
+	static void endFrame(remixapi_Interface& api) { endMap(api, gFogLights); endMap(api, gApiLightMap); }
+
+	static uint64_t lightHash(FSceneNode* frame, AActor* a, const wchar_t* tag) {
+		return (uint64_t)std::hash<std::wstring>{}(key(frame, a) + tag);
+	}
+
+	// lights.api=0: extra fog-only light for Fog-ticked lights
+	static void drawFogLight(remixapi_Interface& api, FSceneNode* frame, AActor* a, const FPlane& colour) {
+		float s = fog(frame, a);
+		if (s <= 0.0f) return;
+		const float k = s * gFogBase;
+		drawSphere(api, gFogLights, a, lightHash(frame, a, L"#fog"), colour.X * k, colour.Y * k, colour.Z * k, gFogRadius, gFogVolScale);
+	}
+
+	// lights.api=1: the light itself, fog glow 0 unless Fog-ticked
+	static void drawApiLight(remixapi_Interface& api, FSceneNode* frame, AActor* a, const FPlane& colour, float range) {
+		if (range <= 0.0f) return;
+		const float k = gApiScale * powf(range / 1000.0f, gApiExponent);
+		drawSphere(api, gApiLightMap, a, lightHash(frame, a, L"#api"), colour.X * k, colour.Y * k, colour.Z * k, gApiRadius, fog(frame, a));
+	}
+
+	static void writeNearest(FSceneNode* frame, const std::vector<AActor*>& lights) {
+		FVector cam = frame->Coords.Origin;
+		std::vector<std::pair<float, AActor*>> d;
+		for (AActor* a : lights) if (a) d.push_back({ (a->Location - cam).Size(), a });
+		size_t n = std::min<size_t>(5, d.size());
+		std::partial_sort(d.begin(), d.begin() + n, d.end(), [](auto& x, auto& y) { return x.first < y.first; });
+		FILE* f = _wfopen(L"LightTuner_near.tmp", L"w, ccs=UTF-8");
+		if (!f) return;
+		fwprintf(f, L"map=%s|api=%d\n", appToUnicode(frame->Level->GetOuter()->GetName()), gApiLights ? 1 : 0);
+		for (size_t i = 0; i < n; i++) {
+			AActor* a = d[i].second;
+			// key|distance(m)|brightness|radius|hue|saturation|multiplier|fog
+			fwprintf(f, L"%s|%.1f|%d|%d|%d|%d|%.3f|%.3f\n", key(frame, a).c_str(), d[i].first / 52.5f,
+				(int)a->LightBrightness, (int)a->LightRadius, (int)a->LightHue, (int)a->LightSaturation, mult(frame, a), fog(frame, a));
+		}
+		fclose(f);
+		MoveFileExW(L"LightTuner_near.tmp", L"LightTuner_near.txt", MOVEFILE_REPLACE_EXISTING);
+	}
+}
+
 void UD3D9RenderDevice::renderLights(FSceneNode* frame, std::vector<AActor*> lightActors) {
 	guard(UD3D9RenderDevice::renderLights);
 
@@ -3606,6 +3778,15 @@ void UD3D9RenderDevice::renderLights(FSceneNode* frame, std::vector<AActor*> lig
 	//m_d3dDevice->SetRenderState(D3DRS_LIGHTING, TRUE);
 
 	std::unordered_set<int> nowEmptySlots = lightSlots->updateActors(lightActors);
+
+	// Light tuner: live per-light strength, and report the nearest lights
+	if ((LightTuner::gFrame++ % 10) == 0) {
+		LightTuner::reload();
+		LightTuner::writeNearest(frame, lightActors);
+	}
+
+	if (remixInterfaceInitialized) LightTuner::beginFrame();
+	const bool useApiLights = remixInterfaceInitialized && LightTuner::gApiLights;
 
 	// Disable lights that no longer exist
 	for (int slot : nowEmptySlots) {
@@ -3634,11 +3815,16 @@ void UD3D9RenderDevice::renderLights(FSceneNode* frame, std::vector<AActor*> lig
 		float brightnessSetting = frame->Viewport->GetOuterUClient()->Brightness * 2.0f;  // 0.5 is "normal"
 		// Some math bollocks that looks ok
 		lightInfo.Range = brightness * pow((actor->LightRadius / LightRadiusDivisor), LightRadiusExponent) * LightMultiplier * brightnessSetting;
+		const float tunerMult = LightTuner::mult(frame, actor);
+		lightInfo.Range *= tunerMult;
 		HRESULT res = m_d3dDevice->SetLight(slot, &lightInfo);
 		assert(res == D3D_OK);
-		res = m_d3dDevice->LightEnable(slot, true);
+		res = m_d3dDevice->LightEnable(slot, tunerMult > 0.0f && !useApiLights);
 		assert(res == D3D_OK);
+		if (useApiLights) LightTuner::drawApiLight(remixInterface, frame, actor, colour, lightInfo.Range);
+		else if (remixInterfaceInitialized) LightTuner::drawFogLight(remixInterface, frame, actor, colour);
 	}
+	if (remixInterfaceInitialized) LightTuner::endFrame(remixInterface);
 
 	//m_d3dDevice->SetRenderState(D3DRS_LIGHTING, FALSE);
 	unguard;
