@@ -904,6 +904,20 @@ UBOOL UD3D9RenderDevice::SetRes(INT NewX, INT NewY, INT NewColorBytes, UBOOL Ful
 		if (remixErr == REMIXAPI_ERROR_CODE_SUCCESS) {
 			remixInterfaceInitialized = true;
 			debugf(NAME_D3D9DrvRTX, TEXT("RTX Remix API initialized!"));
+			// Register the game's D3D9 device with the Remix API. Without this, API calls that add
+			// things to the scene (CreateLight etc., used by Light Tuner) fail with error 7.
+			if (remixInterface.dxvk_RegisterD3D9Device) {
+				// IID_IDirect3DDevice9Ex, defined here so no extra GUID library is needed
+				static const GUID kIIDDevice9Ex = { 0xb18b10ce, 0x2649, 0x405a, { 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a } };
+				IDirect3DDevice9Ex* deviceEx = nullptr;
+				if (SUCCEEDED(m_d3dDevice->QueryInterface(kIIDDevice9Ex, (void**)&deviceEx)) && deviceEx) {
+					remixapi_ErrorCode regErr = remixInterface.dxvk_RegisterD3D9Device(deviceEx);
+					debugf(NAME_D3D9DrvRTX, TEXT("RTX Remix API device registration: %d (0 = ok)"), (int)regErr);
+					deviceEx->Release();
+				} else {
+					debugf(NAME_D3D9DrvRTX, TEXT("RTX Remix API device registration: device has no IDirect3DDevice9Ex"));
+				}
+			}
 		} else {
 			debugf(NAME_D3D9DrvRTX, TEXT("Failed to initialize RTX Remix API! Error: %d"), remixErr);
 		}
