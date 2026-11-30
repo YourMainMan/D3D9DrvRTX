@@ -413,6 +413,11 @@ void UD3D9Render::onLevelChange(FSceneNode* frame) {
 
 	if (UD3D9RenderDevice::remixInterfaceInitialized) {
 		for (const auto& [key, value] : remixConfigVars) {
+			// Light Tuner's Remix lights copy Remix's own light conversion, so they need these too
+			extern float gLightTunerConversionFactor;
+			extern float gLightTunerSphereRadius;
+			if (key == "rtx.lightConversionIntensityFactor") gLightTunerConversionFactor = (float)atof(value.c_str());
+			if (key == "rtx.lightConversionSphereLightFixedRadius") gLightTunerSphereRadius = (float)atof(value.c_str());
 			remixapi_ErrorCode remixErr = UD3D9RenderDevice::remixInterface.SetConfigVariable(key.c_str(), value.c_str());
 			if (remixErr != REMIXAPI_ERROR_CODE_SUCCESS) {
 				debugf(NAME_D3D9DrvRTX, TEXT("Failed to set RTX Remix config variable [%s = %s]! Error: %d"), appFromAnsi(key.c_str()), appFromAnsi(value.c_str()), remixErr);

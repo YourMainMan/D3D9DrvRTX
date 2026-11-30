@@ -3611,6 +3611,9 @@ std::unordered_set<int> UD3D9RenderDevice::LightSlots::updateActors(const std::v
 #include <algorithm>
 #include <cwctype>
 #include <functional>
+// Values Remix's own light conversion uses, updated when the level config sets them (see D3D9Render.cpp)
+float gLightTunerConversionFactor = 3.0f;   // rtx.lightConversionIntensityFactor (rtx.conf: 3.0)
+float gLightTunerSphereRadius = 8.0f;       // rtx.lightConversionSphereLightFixedRadius (rtx.conf: 8)
 namespace LightTuner {
 	static std::map<std::wstring, float> gMult;
 	static std::map<std::wstring, float> gFog;      // per-light fog glow (key without ".fog")
@@ -3618,9 +3621,8 @@ namespace LightTuner {
 	static float gFogVolScale = 50.0f;               // how much more it lights fog than surfaces
 	static float gFogRadius = 8.0f;                  // sphere radius in Unreal units
 	static bool gApiLights = false;
-	static float gApiScale = 2000.0f;   // brightness calibration for lights.api=1
-	static float gApiExponent = 2.0f;   // radiance grows with (range/1000)^exponent, like Remix's own conversion
-	static float gApiRadius = 8.0f;     // sphere radius, matches rtx.lightConversionSphereLightFixedRadius
+	static float gApiScale = 1.0f;      // extra brightness multiplier for lights.api=1 (1 = same as Remix's own conversion)
+	static float gApiRadius = -1.0f;    // sphere radius override; -1 = use rtx.lightConversionSphereLightFixedRadius
 	static ULONGLONG gLastStamp = 0;
 	static int gFrame = 0;
 	static std::wstring gMap;
@@ -3637,7 +3639,7 @@ namespace LightTuner {
 		gMult.clear();
 		gFog.clear();
 		gFogBase = 2.0f; gFogVolScale = 50.0f; gFogRadius = 8.0f;
-		gApiLights = false; gApiScale = 2000.0f; gApiExponent = 2.0f; gApiRadius = 8.0f;
+		gApiLights = false; gApiScale = 1.0f; gApiRadius = -1.0f;
 		FILE* f = _wfopen(L"LightTuner.txt", L"r, ccs=UTF-8");
 		if (!f) return;
 		wchar_t line[512];
@@ -3654,7 +3656,6 @@ namespace LightTuner {
 			else if (k == L"fog.radius") gFogRadius = v;
 			else if (k == L"lights.api") gApiLights = v > 0.5f;
 			else if (k == L"api.scale") gApiScale = v;
-			else if (k == L"api.exponent") gApiExponent = v;
 			else if (k == L"api.radius") gApiRadius = v;
 			else if (k.size() > 4 && k.compare(k.size() - 4, 4, L".fog") == 0) gFog[k.substr(0, k.size() - 4)] = v;
 			else gMult[k] = v;
@@ -3753,11 +3754,19 @@ namespace LightTuner {
 		drawSphere(api, gFogLights, a, lightHash(frame, a, L"#fog"), colour.X * k, colour.Y * k, colour.Z * k, gFogRadius, gFogVolScale);
 	}
 
-	// lights.api=1: the light itself, fog glow 0 unless Fog-ticked
+	// lights.api=1: the light itself, fog glow 0 unless Fog-ticked.
+	// Brightness uses exactly the same maths as Remix's own D3D9 light conversion (dxvk-remix
+	// rtx_light_utils.cpp, lights with no attenuation): end distance = Range,
+	// radiance = 0.01 / (pi * r^2) * Range^2 * lightConversionIntensityFactor, tinted by colour / max(colour).
 	static void drawApiLight(remixapi_Interface& api, FSceneNode* frame, AActor* a, const FPlane& colour, float range) {
 		if (range <= 0.0f) return;
-		const float k = gApiScale * powf(range / 1000.0f, gApiExponent);
-		drawSphere(api, gApiLightMap, a, lightHash(frame, a, L"#api"), colour.X * k, colour.Y * k, colour.Z * k, gApiRadius, fog(frame, a));
+		const float maxC = (std::max)(colour.X, (std::max)(colour.Y, colour.Z));
+		if (maxC <= 0.0f) return;
+		const float radius = gApiRadius > 0.0f ? gApiRadius : gLightTunerSphereRadius;
+		const float kPi = 3.14159265f;
+		const float intensity = 0.01f / (kPi * radius * radius) * range * range * gLightTunerConversionFactor * gApiScale;
+		const float k = intensity / maxC;
+		drawSphere(api, gApiLightMap, a, lightHash(frame, a, L"#api"), colour.X * k, colour.Y * k, colour.Z * k, radius, fog(frame, a));
 	}
 
 	static void writeNearest(FSceneNode* frame, const std::vector<AActor*>& lights) {
