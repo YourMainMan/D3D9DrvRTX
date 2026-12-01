@@ -3670,6 +3670,8 @@ namespace AnimCapture {
 	}
 
 	static void capture(const FTextureInfo& Info) {
+#if UNREAL_GOLD_OLDUNREAL
+		// Only built for OldUnreal 227 (some other games' SDKs have no Texture pointer in FTextureInfo)
 		if (gWant.empty() || !Info.Texture || Info.Format != TEXF_P8 || !Info.Palette || Info.NumMips < 1 || !Info.Mips[0] || !Info.Mips[0]->DataPtr) return;
 		std::wstring name(appToUnicode(Info.Texture->GetPathName()));
 		std::transform(name.begin(), name.end(), name.begin(), ::towlower);
@@ -3702,6 +3704,7 @@ namespace AnimCapture {
 		fclose(f);
 		got++;
 		if (got == w->second) debugf(NAME_D3D9DrvRTX, TEXT("AnimCapture: finished %d frames of %s"), got, Info.Texture->GetPathName());
+#endif
 	}
 }
 
