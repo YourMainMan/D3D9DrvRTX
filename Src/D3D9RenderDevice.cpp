@@ -3718,6 +3718,7 @@ namespace LightTuner {
 	static float gFogVolScale = 50.0f;               // how much more it lights fog than surfaces
 	static float gFogRadius = 8.0f;                  // sphere radius in Unreal units
 	static bool gApiLights = false;
+	static bool gAutoOff255 = true;   // auto.b255off=0 in LightTuner.txt turns the rule off
 	static float gApiScale = 1.0f;      // extra brightness multiplier for lights.api=1 (1 = same as Remix's own conversion)
 	static float gApiRadius = -1.0f;    // sphere radius override; -1 = use rtx.lightConversionSphereLightFixedRadius
 	static ULONGLONG gLastStamp = 0;
@@ -3736,7 +3737,7 @@ namespace LightTuner {
 		gMult.clear();
 		gFog.clear();
 		gFogBase = 2.0f; gFogVolScale = 50.0f; gFogRadius = 8.0f;
-		gApiLights = false; gApiScale = 1.0f; gApiRadius = -1.0f;
+		gApiLights = false; gApiScale = 1.0f; gApiRadius = -1.0f; gAutoOff255 = true;
 		FILE* f = _wfopen(L"LightTuner.txt", L"r, ccs=UTF-8");
 		if (!f) return;
 		wchar_t line[512];
@@ -3754,6 +3755,7 @@ namespace LightTuner {
 			else if (k == L"lights.api") gApiLights = v > 0.5f;
 			else if (k == L"api.scale") gApiScale = v;
 			else if (k == L"api.radius") gApiRadius = v;
+			else if (k == L"auto.b255off") gAutoOff255 = v > 0.5f;
 			else if (k.size() > 4 && k.compare(k.size() - 4, 4, L".fog") == 0) gFog[k.substr(0, k.size() - 4)] = v;
 			else gMult[k] = v;
 		}
@@ -3767,9 +3769,11 @@ namespace LightTuner {
 		return k;
 	}
 	static float mult(FSceneNode* frame, AActor* a) {
-		if (gMult.empty()) return 1.0f;
+		// Rule: lights at full brightness (255) start switched off unless set in LightTuner.txt
+		const float def = (gAutoOff255 && a->LightBrightness >= 255) ? 0.0f : 1.0f;
+		if (gMult.empty()) return def;
 		auto it = gMult.find(key(frame, a));
-		return it == gMult.end() ? 1.0f : it->second;
+		return it == gMult.end() ? def : it->second;
 	}
 	static float fog(FSceneNode* frame, AActor* a) {
 		if (gFog.empty()) return 0.0f;
