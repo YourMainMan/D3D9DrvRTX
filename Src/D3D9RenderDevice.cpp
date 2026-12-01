@@ -3626,6 +3626,85 @@ std::unordered_set<int> UD3D9RenderDevice::LightSlots::updateActors(const std::v
 #include <algorithm>
 #include <cwctype>
 #include <functional>
+
+/*-----------------------------------------------------------------------------
+	Animation recorder. List texture path names in System64\AnimCapture.txt
+	(one per line, optionally "Name=frames", default 128). Each time one of
+	those animated textures changes, its new frame is saved as
+	AnimCapture\<name>\fNNN.tga, until it has enough frames. Used to build
+	sprite-sheet versions of Unreal's animated textures for Remix.
+	The texture must be on the hash_tex_blacklist while recording.
+-----------------------------------------------------------------------------*/
+namespace AnimCapture {
+	static std::map<std::wstring, int> gWant;   // lower-case path name -> frames wanted
+	static std::map<std::wstring, int> gGot;
+	static ULONGLONG gStamp = 1;
+	static DWORD gLastCheck = 0;
+
+	static void reload() {
+		DWORD now = GetTickCount();
+		if (now - gLastCheck < 1000) return;
+		gLastCheck = now;
+		WIN32_FILE_ATTRIBUTE_DATA d;
+		ULONGLONG st = 0;
+		if (GetFileAttributesExW(L"AnimCapture.txt", GetFileExInfoStandard, &d))
+			st = (((ULONGLONG)d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
+		if (st == gStamp) return;
+		gStamp = st;
+		gWant.clear();
+		FILE* f = _wfopen(L"AnimCapture.txt", L"r, ccs=UTF-8");
+		if (!f) return;
+		wchar_t line[512];
+		while (fgetws(line, 512, f)) {
+			std::wstring l(line);
+			while (!l.empty() && iswspace(l.back())) l.pop_back();
+			if (l.empty() || l[0] == L';' || l[0] == L'#') continue;
+			int frames = 128;
+			size_t eq = l.find(L'=');
+			if (eq != std::wstring::npos) { frames = _wtoi(l.substr(eq + 1).c_str()); l = l.substr(0, eq); }
+			while (!l.empty() && iswspace(l.back())) l.pop_back();
+			std::transform(l.begin(), l.end(), l.begin(), ::towlower);
+			gWant[l] = frames > 0 ? frames : 128;
+		}
+		fclose(f);
+	}
+
+	static void capture(const FTextureInfo& Info) {
+		if (gWant.empty() || !Info.Texture || Info.Format != TEXF_P8 || !Info.Palette || Info.NumMips < 1 || !Info.Mips[0] || !Info.Mips[0]->DataPtr) return;
+		std::wstring name(appToUnicode(Info.Texture->GetPathName()));
+		std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+		auto w = gWant.find(name);
+		if (w == gWant.end()) return;
+		int& got = gGot[name];
+		if (got >= w->second) return;
+		CreateDirectoryW(L"AnimCapture", nullptr);
+		std::wstring dir = L"AnimCapture\\" + name;
+		CreateDirectoryW(dir.c_str(), nullptr);
+		wchar_t path[600];
+		swprintf(path, 600, L"%s\\f%03d.tga", dir.c_str(), got);
+		FILE* f = _wfopen(path, L"wb");
+		if (!f) return;
+		const int W = Info.Mips[0]->USize, H = Info.Mips[0]->VSize;
+		unsigned char hdr[18] = { 0 };
+		hdr[2] = 2;                                   // uncompressed true colour
+		hdr[12] = W & 255; hdr[13] = W >> 8; hdr[14] = H & 255; hdr[15] = H >> 8;
+		hdr[16] = 32; hdr[17] = 0x28;                 // 32 bpp, top-left origin, 8 alpha bits
+		fwrite(hdr, 1, 18, f);
+		std::vector<unsigned char> row(W * 4);
+		const BYTE* src = Info.Mips[0]->DataPtr;
+		for (int y = 0; y < H; y++) {
+			for (int x = 0; x < W; x++) {
+				const FColor& c = Info.Palette[src[y * W + x]];
+				row[x * 4 + 0] = c.B; row[x * 4 + 1] = c.G; row[x * 4 + 2] = c.R; row[x * 4 + 3] = 255;
+			}
+			fwrite(row.data(), 1, row.size(), f);
+		}
+		fclose(f);
+		got++;
+		if (got == w->second) debugf(NAME_D3D9DrvRTX, TEXT("AnimCapture: finished %d frames of %s"), got, Info.Texture->GetPathName());
+	}
+}
+
 // Values Remix's own light conversion uses, updated when the level config sets them (see D3D9Render.cpp)
 float gLightTunerConversionFactor = 3.0f;   // rtx.lightConversionIntensityFactor (rtx.conf: 3.0)
 float gLightTunerSphereRadius = 8.0f;       // rtx.lightConversionSphereLightFixedRadius (rtx.conf: 8)
@@ -3788,16 +3867,17 @@ namespace LightTuner {
 		FVector cam = frame->Coords.Origin;
 		std::vector<std::pair<float, AActor*>> d;
 		for (AActor* a : lights) if (a) d.push_back({ (a->Location - cam).Size(), a });
-		size_t n = std::min<size_t>(5, d.size());
+		size_t n = std::min<size_t>(20, d.size());
 		std::partial_sort(d.begin(), d.begin() + n, d.end(), [](auto& x, auto& y) { return x.first < y.first; });
 		FILE* f = _wfopen(L"LightTuner_near.tmp", L"w, ccs=UTF-8");
 		if (!f) return;
 		fwprintf(f, L"map=%s|api=%d\n", appToUnicode(frame->Level->GetOuter()->GetName()), gApiLights ? 1 : 0);
 		for (size_t i = 0; i < n; i++) {
 			AActor* a = d[i].second;
-			// key|distance(m)|brightness|radius|hue|saturation|multiplier|fog
-			fwprintf(f, L"%s|%.1f|%d|%d|%d|%d|%.3f|%.3f\n", key(frame, a).c_str(), d[i].first / 52.5f,
-				(int)a->LightBrightness, (int)a->LightRadius, (int)a->LightHue, (int)a->LightSaturation, mult(frame, a), fog(frame, a));
+			// key|distance(m)|brightness|radius|hue|saturation|multiplier|fog|x|y|z
+			fwprintf(f, L"%s|%.1f|%d|%d|%d|%d|%.3f|%.3f|%.0f|%.0f|%.0f\n", key(frame, a).c_str(), d[i].first / 52.5f,
+				(int)a->LightBrightness, (int)a->LightRadius, (int)a->LightHue, (int)a->LightSaturation, mult(frame, a), fog(frame, a),
+				a->Location.X, a->Location.Y, a->Location.Z);
 		}
 		fclose(f);
 		MoveFileExW(L"LightTuner_near.tmp", L"LightTuner_near.txt", MOVEFILE_REPLACE_EXISTING);
@@ -4853,6 +4933,9 @@ void UD3D9RenderDevice::SetTextureNoCheck(DWORD texNum, FTexInfo& Tex, FTextureI
 		}
 #endif
 		Info.bRealtimeChanged = 0;
+
+		AnimCapture::reload();
+		AnimCapture::capture(Info);
 
 		//Set palette index 0 to black for masked paletted textures
 		if (Info.Palette && (PolyFlags & PF_Masked)) {
