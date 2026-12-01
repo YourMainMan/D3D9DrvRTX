@@ -3718,6 +3718,7 @@ namespace LightTuner {
 	static float gFogVolScale = 50.0f;               // how much more it lights fog than surfaces
 	static float gFogRadius = 8.0f;                  // sphere radius in Unreal units
 	static bool gApiLights = false;
+	static float gFogTint = 0.25f;     // fog.tint: how much of the light's colour shows in the fog (0 = white, 1 = full colour)
 	static bool gAutoOff255 = true;   // auto.b255off=0 in LightTuner.txt turns the rule off
 	static float gApiScale = 1.0f;      // extra brightness multiplier for lights.api=1 (1 = same as Remix's own conversion)
 	static float gApiRadius = -1.0f;    // sphere radius override; -1 = use rtx.lightConversionSphereLightFixedRadius
@@ -3737,7 +3738,7 @@ namespace LightTuner {
 		gMult.clear();
 		gFog.clear();
 		gFogBase = 2.0f; gFogVolScale = 50.0f; gFogRadius = 8.0f;
-		gApiLights = false; gApiScale = 1.0f; gApiRadius = -1.0f; gAutoOff255 = true;
+		gApiLights = false; gApiScale = 1.0f; gApiRadius = -1.0f; gAutoOff255 = true; gFogTint = 0.25f;
 		FILE* f = _wfopen(L"LightTuner.txt", L"r, ccs=UTF-8");
 		if (!f) return;
 		wchar_t line[512];
@@ -3756,6 +3757,7 @@ namespace LightTuner {
 			else if (k == L"api.scale") gApiScale = v;
 			else if (k == L"api.radius") gApiRadius = v;
 			else if (k == L"auto.b255off") gAutoOff255 = v > 0.5f;
+			else if (k == L"fog.tint") gFogTint = (std::max)(0.0f, (std::min)(1.0f, v));
 			else if (k.size() > 4 && k.compare(k.size() - 4, 4, L".fog") == 0) gFog[k.substr(0, k.size() - 4)] = v;
 			else gMult[k] = v;
 		}
@@ -3847,12 +3849,24 @@ namespace LightTuner {
 		return (uint64_t)std::hash<std::wstring>{}(key(frame, a) + tag);
 	}
 
+	// Colour for the fog glow: mostly white with a hint of the light's colour (fog.tint),
+	// keeping the same brightness (luminance) as the light's own colour.
+	static void fogColour(const FPlane& c, float& r, float& g, float& b) {
+		const float lum = 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
+		r = gFogTint * c.X + (1.0f - gFogTint) * lum;
+		g = gFogTint * c.Y + (1.0f - gFogTint) * lum;
+		b = gFogTint * c.Z + (1.0f - gFogTint) * lum;
+		const float l2 = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+		if (l2 > 0.0f) { const float f = lum / l2; r *= f; g *= f; b *= f; }
+	}
+
 	// lights.api=0: extra fog-only light for Fog-ticked lights
 	static void drawFogLight(remixapi_Interface& api, FSceneNode* frame, AActor* a, const FPlane& colour) {
 		float s = fog(frame, a);
 		if (s <= 0.0f) return;
 		const float k = s * gFogBase;
-		drawSphere(api, gFogLights, a, lightHash(frame, a, L"#fog"), colour.X * k, colour.Y * k, colour.Z * k, gFogRadius, gFogVolScale);
+		float r, g, b; fogColour(colour, r, g, b);
+		drawSphere(api, gFogLights, a, lightHash(frame, a, L"#fog"), r * k, g * k, b * k, gFogRadius, gFogVolScale);
 	}
 
 	// lights.api=1: the light itself, fog glow 0 unless Fog-ticked.
@@ -3867,7 +3881,17 @@ namespace LightTuner {
 		const float kPi = 3.14159265f;
 		const float intensity = 0.01f / (kPi * radius * radius) * range * range * gLightTunerConversionFactor * gApiScale;
 		const float k = intensity / maxC;
-		drawSphere(api, gApiLightMap, a, lightHash(frame, a, L"#api"), colour.X * k, colour.Y * k, colour.Z * k, radius, fog(frame, a));
+		const float f = fog(frame, a);
+		if (f <= 0.0f || gFogTint >= 1.0f) {
+			drawSphere(api, gApiLightMap, a, lightHash(frame, a, L"#api"), colour.X * k, colour.Y * k, colour.Z * k, radius, f);
+			return;
+		}
+		// Fog-ticked: the light itself lights surfaces only, and a matching fog-only light
+		// (very dim on surfaces, strong in fog) carries the whiter fog colour.
+		drawSphere(api, gApiLightMap, a, lightHash(frame, a, L"#api"), colour.X * k, colour.Y * k, colour.Z * k, radius, 0.0f);
+		const float eps = 0.02f;
+		float r, g, b; fogColour(colour, r, g, b);
+		drawSphere(api, gFogLights, a, lightHash(frame, a, L"#apifog"), r * k * eps, g * k * eps, b * k * eps, radius, f / eps);
 	}
 
 	static void writeNearest(FSceneNode* frame, const std::vector<AActor*>& lights) {
