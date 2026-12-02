@@ -3714,6 +3714,7 @@ float gLightTunerSphereRadius = 8.0f;       // rtx.lightConversionSphereLightFix
 namespace LightTuner {
 	static std::map<std::wstring, float> gMult;
 	static std::map<std::wstring, float> gFog;      // per-light fog glow (key without ".fog")
+	static std::map<std::wstring, float> gSteady;   // per-light "hold steady" (key without ".steady"): no flicker/pulse/strobe
 	static float gFogBase = 2.0f;                    // radiance of a fog light at fog strength 1
 	static float gFogVolScale = 50.0f;               // how much more it lights fog than surfaces
 	static float gFogRadius = 8.0f;                  // sphere radius in Unreal units
@@ -3737,6 +3738,7 @@ namespace LightTuner {
 		gLastStamp = st;
 		gMult.clear();
 		gFog.clear();
+		gSteady.clear();
 		gFogBase = 2.0f; gFogVolScale = 50.0f; gFogRadius = 8.0f;
 		gApiLights = false; gApiScale = 1.0f; gApiRadius = -1.0f; gAutoOff255 = true; gFogTint = 0.25f;
 		FILE* f = _wfopen(L"LightTuner.txt", L"r, ccs=UTF-8");
@@ -3758,6 +3760,7 @@ namespace LightTuner {
 			else if (k == L"api.radius") gApiRadius = v;
 			else if (k == L"auto.b255off") gAutoOff255 = v > 0.5f;
 			else if (k == L"fog.tint") gFogTint = (std::max)(0.0f, (std::min)(1.0f, v));
+			else if (k.size() > 7 && k.compare(k.size() - 7, 7, L".steady") == 0) { if (v > 0.5f) gSteady[k.substr(0, k.size() - 7)] = v; }
 			else if (k.size() > 4 && k.compare(k.size() - 4, 4, L".fog") == 0) gFog[k.substr(0, k.size() - 4)] = v;
 			else gMult[k] = v;
 		}
@@ -3776,6 +3779,10 @@ namespace LightTuner {
 		if (gMult.empty()) return def;
 		auto it = gMult.find(key(frame, a));
 		return it == gMult.end() ? def : it->second;
+	}
+	static bool steady(FSceneNode* frame, AActor* a) {
+		if (gSteady.empty()) return false;
+		return gSteady.find(key(frame, a)) != gSteady.end();
 	}
 	static float fog(FSceneNode* frame, AActor* a) {
 		if (gFog.empty()) return 0.0f;
@@ -3905,10 +3912,10 @@ namespace LightTuner {
 		fwprintf(f, L"map=%s|api=%d\n", appToUnicode(frame->Level->GetOuter()->GetName()), gApiLights ? 1 : 0);
 		for (size_t i = 0; i < n; i++) {
 			AActor* a = d[i].second;
-			// key|distance(m)|brightness|radius|hue|saturation|multiplier|fog|x|y|z
-			fwprintf(f, L"%s|%.1f|%d|%d|%d|%d|%.3f|%.3f|%.0f|%.0f|%.0f\n", key(frame, a).c_str(), d[i].first / 52.5f,
+			// key|distance(m)|brightness|radius|hue|saturation|multiplier|fog|x|y|z|lighttype|steady
+			fwprintf(f, L"%s|%.1f|%d|%d|%d|%d|%.3f|%.3f|%.0f|%.0f|%.0f|%d|%d\n", key(frame, a).c_str(), d[i].first / 52.5f,
 				(int)a->LightBrightness, (int)a->LightRadius, (int)a->LightHue, (int)a->LightSaturation, mult(frame, a), fog(frame, a),
-				a->Location.X, a->Location.Y, a->Location.Z);
+				a->Location.X, a->Location.Y, a->Location.Z, (int)a->LightType, steady(frame, a) ? 1 : 0);
 		}
 		fclose(f);
 		MoveFileExW(L"LightTuner_near.tmp", L"LightTuner_near.txt", MOVEFILE_REPLACE_EXISTING);
@@ -3948,7 +3955,12 @@ void UD3D9RenderDevice::renderLights(FSceneNode* frame, std::vector<AActor*> lig
 		const int& slot = pair.second;
 		FLOAT brightness = actor->LightBrightness / 255.0f;
 		FPlane colour;
+		// Light tuner "Steady": treat a flickering/pulsing/strobing light as steady while working out its brightness
+		const bool holdSteady = actor->LightType != LT_None && actor->LightType != LT_Steady && LightTuner::steady(frame, actor);
+		const BYTE oldLightType = actor->LightType;
+		if (holdSteady) actor->LightType = LT_Steady;
 		GRender->GlobalLighting(true, actor, brightness, colour);
+		if (holdSteady) actor->LightType = oldLightType;
 		D3DLIGHT9 lightInfo = D3DLIGHT9();
 		lightInfo.Type = D3DLIGHT_POINT;
 		lightInfo.Position = D3DVECTOR{ actor->Location.X, actor->Location.Y, actor->Location.Z };
